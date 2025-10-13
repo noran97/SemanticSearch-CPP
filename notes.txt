@@ -1,0 +1,103 @@
+Examples:
+  # Index with FAISS and save
+  /home/nor/smol_chat/sem/semantic_search --db-type faiss --index /path/to/documents --save-index my_index.bin
+
+  # Load index and search
+  /home/nor/smol_chat/sem/semantic_search --db-type faiss --load-index my_index.bin --search query.pdf --topk 10
+
+  # Search by text
+  /home/nor/smol_chat/sem/semantic_search
+
+expected results 
+nor@nor:~/smol_chat/sem$ /home/nor/smol_chat/sem/semantic_search --db-type faiss --index ../uploads/ --save-index my_index.bin
+
+================================================================================
+Semantic Search Engine
+================================================================================
+Model:      /home/nor/.cache/llama.cpp/ggml-org_embeddinggemma-300M-GGUF_embeddinggemma-300M-Q8_0.gguf
+Executable: /home/nor/smol_chat/externals/llama.cpp/build/bin/llama-embedding
+DB Type:    faiss
+================================================================================
+
+Detecting embedding dimension...
+Detected embedding dimension: 1
+Initialized SemanticSearchEngine with FAISS (Flat) vector database
+Indexing directory: ../uploads/
+Recursive: Yes
+
+Indexing directory: ../uploads/
+Processing: ../uploads/project-brief.pdf
+  Generating embedding...
+  Text truncated from 6890 to 2005 chars
+  Indexed successfully. Text length: 6890, Embedding dim: 1, Vector ID: 0
+Processing: ../uploads/resume.pdf
+  Generating embedding...
+  Text truncated from 4829 to 2005 chars
+  Indexed successfully. Text length: 4829, Embedding dim: 1, Vector ID: 1
+Processing: ../uploads/Blac.png
+Warning: Invalid resolution 0 dpi. Using 70 instead.
+  Generating embedding...
+  Indexed successfully. Text length: 76, Embedding dim: 1, Vector ID: 2
+
+Indexing completed! Total files indexed: 3
+
+Indexing completed!
+
+Saving index to: my_index.bin
+Saving vector database...
+✓ Vector database saved
+Saving file metadata...
+✓ File metadata saved
+✓ Index fully saved to: my_index.bin
+
+
+Done!
+-------------------------------------------------
+nor@nor:~/smol_chat/sem$   /home/nor/smol_chat/sem/semantic_search --db-type faiss --load-index my_index.bin --search ../received_cv.pdf --topk 10
+
+================================================================================
+Semantic Search Engine
+================================================================================
+Model:      /home/nor/.cache/llama.cpp/ggml-org_embeddinggemma-300M-GGUF_embeddinggemma-300M-Q8_0.gguf
+Executable: /home/nor/smol_chat/externals/llama.cpp/build/bin/llama-embedding
+DB Type:    faiss
+================================================================================
+
+Detecting embedding dimension...
+Detected embedding dimension: 1
+Initialized SemanticSearchEngine with FAISS (Flat) vector database
+Loading index from: my_index.bin
+Index loaded from: my_index.bin
+Loaded 3 files
+
+
+Searching for files similar to file: ../received_cv.pdf
+Searching for files similar to: ../received_cv.pdf
+Generating embedding for query...
+  Text truncated from 5853 to 2005 chars
+
+================================================================================
+Search Results (Top 3)
+================================================================================
+
+[1] resume.pdf
+    Path:       ../uploads/resume.pdf
+    Type:       .pdf
+    Similarity: 1.0000
+                                                                              ...
+
+[2] project-brief.pdf
+    Path:       ../uploads/project-brief.pdf
+    Type:       .pdf
+    Similarity: 0.9989
+
+[3] Blac.png
+    Path:       ../uploads/Blac.png
+    Type:       .png
+    Similarity: 0.9983
+
+
+================================================================================
+
+Done!
+
