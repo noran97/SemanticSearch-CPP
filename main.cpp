@@ -1,224 +1,271 @@
-#include "vector_db.h"
+#include "cv_search.h"
 #include <iostream>
 #include <iomanip>
-#include <string>
-#include "enhanced.h" // Assumed to contain FileInfo struct and SemanticSearchEngine class
-
-#include <algorithm>
-// Note: This function only prints the usage string, it does not perform argument parsing.
-void printUsage(const char* programName) {
-    std::cout << "Usage: " << programName << " [OPTIONS]\n\n"
-              << "Options:\n"
-              << "  --index <directory>             Index a directory\n"
-              << "  --recursive                     Index recursively (default: true)\n"
-              << "  --no-recursive                  Index only top-level directory\n"
-              << "  --search <file>                 Search for similar files\n"
-              << "  --search-text <text>            Search using text query\n"
-              << "  --topk <number>                 Number of results to return (default: 5)\n"
-              << "  --save-index <file>             Save index to file\n"
-              << "  --load-index <file>             Load index from file\n"
-              << "  --model <path>                  Model path (default: ggml-org/embeddinggemma-300M-GGUF)\n"
-              << "  --executable <path>             llama-embedding executable path (default: ./llama-embedding)\n"
-              << "  --db-type <type>                Vector database type:\n"
-              << "                                     inmemory  - Simple in-memory search (default)\n"
-              << "                                     faiss     - FAISS Flat index\n"
-              << "                                     faiss-ivf - FAISS IVF index (faster for large datasets)\n"
-              << "                                     hnsw      - HNSW index (very fast approximate search)\n"
-              << "  --help                          Show this help message\n\n"
-              << "Examples:\n"
-              << "  # Index with FAISS and save\n"
-              << "  " << programName << " --db-type faiss --index /path/to/documents --save-index my_index.bin\n\n"
-              << "  # Load index and search\n"
-              << "  " << programName << " --db-type faiss --load-index my_index.bin --search query.pdf --topk 10\n\n"
-              << "  # Search by text\n"
-              << "  " << programName;
-}
-
-// Assuming FileInfo struct is defined in enhanced.h
-void printResults(const std::vector<FileInfo>& results) {
-    if (results.empty()) {
-        std::cout << "\nNo results found.\n" << std::endl;
-        return;
-    }
-    
+#include <limits>
+#include <filesystem>
+using namespace std::filesystem;
+namespace fs = std::filesystem;
+void printSearchResults(const std::vector<CVSearchEngine::CVResult>& results) {
     std::cout << "\n" << std::string(80, '=') << std::endl;
-    std::cout << "Search Results (Top " << results.size() << ")" << std::endl;
+    std::cout << "SEARCH RESULTS - Top " << results.size() << " Candidates" << std::endl;
     std::cout << std::string(80, '=') << std::endl;
     
     for (size_t i = 0; i < results.size(); ++i) {
-        std::cout << "\n[" << (i + 1) << "] " << results[i].filename << std::endl;
-        std::cout << "    Path:       " << results[i].path << std::endl;
-        std::cout << "    Type:       " << results[i].fileType << std::endl;
-        std::cout << "    Similarity: " << std::fixed << std::setprecision(4) 
-                  << results[i].similarity << std::endl;
+        const auto& result = results[i];
         
-        // Show text preview (first 200 characters)
-        if (!results[i].extractedText.empty()) {
-            std::string preview = results[i].extractedText.substr(0, 200);
-            // Replace newlines with spaces for cleaner output
-            std::replace(preview.begin(), preview.end(), '\n', ' ');
-            std::cout << "    Preview:    " << preview;
-            if (results[i].extractedText.length() > 200) {
-                std::cout << "...";
+        std::cout << "\n#" << (i + 1) << " - " << result.fileInfo.filename << std::endl;
+        std::cout << std::string(80, '-') << std::endl;
+        
+        std::cout << "Overall Match: " << std::fixed << std::setprecision(1) 
+                  << (result.overallScore * 100) << "%" << std::endl;
+        
+        std::cout << "  └─ Semantic: " << (result.semanticScore * 100) << "%"
+                  << " | Skills: " << (result.skillMatchScore * 100) << "%"
+                  << " | Experience: " << result.profile.yearsOfExperience << " years"
+                  << std::endl;
+        
+        // Display matched skills
+        std::cout << "\nSkills Found: ";
+        if (result.profile.skills.empty()) {
+            std::cout << "None detected";
+        } else {
+            for (size_t j = 0; j < std::min(result.profile.skills.size(), size_t(5)); ++j) {
+                std::cout << result.profile.skills[j];
+                if (j < std::min(result.profile.skills.size(), size_t(5)) - 1) {
+                    std::cout << ", ";
+                }
+            }
+            if (result.profile.skills.size() > 5) {
+                std::cout << " +" << (result.profile.skills.size() - 5) << " more";
+            }
+        }
+        std::cout << std::endl;
+        
+        // Display contact info if available
+        if (!result.profile.email.empty() || !result.profile.phone.empty()) {
+            std::cout << "\nContact: ";
+            if (!result.profile.email.empty()) {
+                std::cout << result.profile.email;
+            }
+            if (!result.profile.phone.empty()) {
+                if (!result.profile.email.empty()) std::cout << " | ";
+                std::cout << result.profile.phone;
             }
             std::cout << std::endl;
         }
+        
+        std::cout << "\nFile Location: " << result.fileInfo.path << std::endl;
     }
     
     std::cout << "\n" << std::string(80, '=') << std::endl;
 }
 
-int main(int argc, char* argv[]) {
-    // Default parameters
-    std::string indexDir;
-    std::string searchFile;
-    std::string searchText; // Assuming this is also a parameter for the engine
-    std::string saveIndexPath;
-    std::string loadIndexPath;
-    std::string modelPath = "/home/nor/.cache/llama.cpp/ggml-org_embeddinggemma-300M-GGUF_embeddinggemma-300M-Q8_0.gguf";
-    std::string executablePath = "/home/nor/smol_chat/externals/llama.cpp/build/bin/llama-embedding";
-    int topK = 5;
-    bool recursive = true;
-    bool needIndex = false;
-    bool needSearch = false;
+void searchAIEngineer(CVSearchEngine& engine) {
+    CVSearchEngine::SearchCriteria criteria;
+    criteria.jobDescription = "AI Engineer with strong machine learning and deep learning skills. "
+                              "Experience with Python, TensorFlow, PyTorch. "
+                              "Computer vision and NLP background preferred.";
     
-    DBType dbTypeChoice = DBType::IN_MEMORY; // Default Vector DB type
-    std::string dbTypeStr = "inmemory";
+    criteria.requiredSkills = {"python", "machine learning", "deep learning", 
+                               "tensorflow", "pytorch"};
+    criteria.preferredSkills = {"computer vision", "nlp", "opencv", "transformers"};
+    criteria.minYearsExperience = 3;
+    criteria.maxYearsExperience = 10;
+    
+    std::cout << "\n🔍 Searching for AI Engineers with 3-10 years experience..." << std::endl;
+    auto results = engine.searchCVs(criteria, 5);
+    printSearchResults(results);
+}
 
-    // Parse command line arguments
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        
-        if (arg == "--help" || arg == "-h") {
-            printUsage(argv[0]);
-            return 0;
-        }
-        else if (arg == "--index" && i + 1 < argc) {
-            indexDir = argv[++i];
-            needIndex = true;
-        }
-        else if (arg == "--recursive") {
-            recursive = true;
-        }
-        else if (arg == "--no-recursive") {
-            recursive = false;
-        }
-        else if (arg == "--search" && i + 1 < argc) {
-            searchFile = argv[++i];
-            needSearch = true;
-        }
-        else if (arg == "--search-text" && i + 1 < argc) { // Handle text search
-            searchText = argv[++i];
-            needSearch = true;
-        }
-        else if (arg == "--topk" && i + 1 < argc) {
-            try {
-                topK = std::stoi(argv[++i]);
-            } catch (const std::exception& e) {
-                std::cerr << "Error: --topk requires an integer value." << std::endl;
-                return 1;
-            }
-        }
-        else if (arg == "--save-index" && i + 1 < argc) {
-            saveIndexPath = argv[++i];
-        }
-        else if (arg == "--load-index" && i + 1 < argc) {
-            loadIndexPath = argv[++i];
-        }
-        else if (arg == "--model" && i + 1 < argc) {
-            modelPath = argv[++i];
-        }
-        else if (arg == "--executable" && i + 1 < argc) {
-            executablePath = argv[++i];
-        }
-        else if (arg == "--db-type" && i + 1 < argc) { // <--- THIS WAS MISSING
-            dbTypeStr = argv[++i];
-            if (dbTypeStr == "inmemory") {
-                dbTypeChoice = DBType::IN_MEMORY;
-            } else if (dbTypeStr == "faiss") {
-                dbTypeChoice = DBType::FAISS_FLAT;
-            } else if (dbTypeStr == "faiss-ivf") {
-                dbTypeChoice = DBType::FAISS_IVF;
-            } else if (dbTypeStr == "hnsw") {
-                dbTypeChoice = DBType::HNSW;
-            } else {
-                std::cerr << "Error: Unknown DB type '" << dbTypeStr << "'." << std::endl;
-                printUsage(argv[0]);
-                return 1;
-            }
-        }
-        else {
-            std::cerr << "Unknown argument: " << arg << std::endl;
-            printUsage(argv[0]);
-            return 1;
+void searchSoftwareDeveloper(CVSearchEngine& engine) {
+    CVSearchEngine::SearchCriteria criteria;
+    criteria.jobDescription = "Software Developer with full-stack experience. "
+                              "Proficient in modern web technologies, databases, and cloud platforms. "
+                              "Experience with agile development methodologies.";
+    
+    criteria.requiredSkills = {"python", "javascript", "react", "node.js", "sql"};
+    criteria.preferredSkills = {"aws", "docker", "kubernetes", "agile"};
+    criteria.minYearsExperience = 2;
+    criteria.maxYearsExperience = 8;
+    
+    std::cout << "\n🔍 Searching for Software Developers with 2-8 years experience..." << std::endl;
+    auto results = engine.searchCVs(criteria, 5);
+    printSearchResults(results);
+}
+
+void searchDataScientist(CVSearchEngine& engine) {
+    CVSearchEngine::SearchCriteria criteria;
+    criteria.jobDescription = "Data Scientist with expertise in statistical analysis, "
+                              "machine learning, and data visualization. "
+                              "Strong programming skills in Python and R.";
+    
+    criteria.requiredSkills = {"python", "machine learning", "statistics", 
+                               "data analysis", "pandas"};
+    criteria.preferredSkills = {"r", "tableau", "sql", "spark", "scikit-learn"};
+    criteria.minYearsExperience = 2;
+    criteria.maxYearsExperience = 10;
+    criteria.education = "master";
+    
+    std::cout << "\n🔍 Searching for Data Scientists with Master's degree and 2-10 years..." << std::endl;
+    auto results = engine.searchCVs(criteria, 5);
+    printSearchResults(results);
+}
+
+void customSearch(CVSearchEngine& engine) {
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    
+    CVSearchEngine::SearchCriteria criteria;
+    
+    std::cout << "\n=== Custom Search ===" << std::endl;
+    
+    // Get job description
+    std::cout << "\nEnter job description (or job title): ";
+    std::getline(std::cin, criteria.jobDescription);
+    
+    // Get required skills
+    std::cout << "\nEnter required skills (comma-separated): ";
+    std::string skillsInput;
+    std::getline(std::cin, skillsInput);
+    
+    std::istringstream skillsStream(skillsInput);
+    std::string skill;
+    while (std::getline(skillsStream, skill, ',')) {
+        // Trim whitespace
+        skill.erase(0, skill.find_first_not_of(" \t"));
+        skill.erase(skill.find_last_not_of(" \t") + 1);
+        if (!skill.empty()) {
+            criteria.requiredSkills.push_back(skill);
         }
     }
     
-    // Validate arguments
-    if (!needIndex && !needSearch && loadIndexPath.empty()) {
-        std::cerr << "Error: Must specify --index, --search, --search-text, or --load-index\n" << std::endl;
-        printUsage(argv[0]);
+    // Get preferred skills
+    std::cout << "Enter preferred skills (comma-separated, optional): ";
+    std::string prefSkillsInput;
+    std::getline(std::cin, prefSkillsInput);
+    
+    std::istringstream prefSkillsStream(prefSkillsInput);
+    while (std::getline(prefSkillsStream, skill, ',')) {
+        skill.erase(0, skill.find_first_not_of(" \t"));
+        skill.erase(skill.find_last_not_of(" \t") + 1);
+        if (!skill.empty()) {
+            criteria.preferredSkills.push_back(skill);
+        }
+    }
+    
+    // Get experience range
+    std::cout << "Minimum years of experience: ";
+    std::cin >> criteria.minYearsExperience;
+    
+    std::cout << "Maximum years of experience: ";
+    std::cin >> criteria.maxYearsExperience;
+    
+    // Get education requirement
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    std::cout << "Required education (bachelor/master/phd, or leave empty): ";
+    std::getline(std::cin, criteria.education);
+    
+    // Get number of results
+    std::cout << "Number of top results to show: ";
+    int topK;
+    std::cin >> topK;
+    
+    std::cout << "\n🔍 Searching..." << std::endl;
+    auto results = engine.searchCVs(criteria, topK);
+    printSearchResults(results);
+}
+
+int main(int argc, char* argv[]) {
+    if (argc < 4) {
+        std::cout << "Usage: " << argv[0] 
+                  << " <cv_directory> <model_path> <llama_executable>" << std::endl;
+        std::cout << "\nExample:" << std::endl;
+        std::cout << "  " << argv[0] << " ./cvs ./model.gguf ./llama-embedding" << std::endl;
         return 1;
     }
     
-    if (needSearch && searchFile.empty() && searchText.empty()) {
-         std::cerr << "Error: --search requires a file path or --search-text requires text input.\n" << std::endl;
-         return 1;
+    std::string cvDirectory = argv[1];
+    std::string modelPath = argv[2];
+    std::string llamaExec = argv[3];
+    
+    std::cout << "\n╔════════════════════════════════════════╗" << std::endl;
+    std::cout << "║   CV Semantic Search Engine for HR    ║" << std::endl;
+    std::cout << "╚════════════════════════════════════════╝\n" << std::endl;
+    
+    // Initialize search engine
+    // Use FAISS_FLAT for small datasets (<100 CVs)
+    // Use FAISS_IVF for large datasets (>1000 CVs)
+    CVSearchEngine engine(modelPath, llamaExec, DBType::FAISS_FLAT);
+    
+    // Check if index already exists
+    std::string indexPath = "cv_index.bin";
+    if (fs::exists(indexPath)) {
+        std::cout << "Loading existing index..." << std::endl;
+        try {
+            engine.loadCVIndex(indexPath);
+            std::cout << "✓ Index loaded successfully!\n" << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "Error loading index: " << e.what() << std::endl;
+            std::cout << "Creating new index...\n" << std::endl;
+            engine.indexDirectory(cvDirectory, true);
+            engine.saveCVIndex(indexPath);
+        }
+    } else {
+        std::cout << "Creating new index from: " << cvDirectory << "\n" << std::endl;
+        engine.indexDirectory(cvDirectory, true);
+        std::cout << "\nSaving index..." << std::endl;
+        engine.saveCVIndex(indexPath);
+        std::cout << "✓ Index saved to: " << indexPath << "\n" << std::endl;
     }
     
-    try {
+    // Interactive search loop
+    while (true) {
         std::cout << "\n" << std::string(80, '=') << std::endl;
-        std::cout << "Semantic Search Engine" << std::endl;
+        std::cout << "SEARCH MENU" << std::endl;
         std::cout << std::string(80, '=') << std::endl;
-        std::cout << "Model:      " << modelPath << std::endl;
-        std::cout << "Executable: " << executablePath << std::endl;
-        std::cout << "DB Type:    " << dbTypeStr << std::endl; // Output the parsed type
-        std::cout << std::string(80, '=') << "\n" << std::endl;
+        std::cout << "1. Search for AI/ML Engineer" << std::endl;
+        std::cout << "2. Search for Software Developer" << std::endl;
+        std::cout << "3. Search for Data Scientist" << std::endl;
+        std::cout << "4. Custom Search" << std::endl;
+        std::cout << "5. Reindex CVs" << std::endl;
+        std::cout << "6. Exit" << std::endl;
+        std::cout << "\nChoice: ";
         
-        // Initialize search engine with the parsed DBType
-        SemanticSearchEngine engine(modelPath, executablePath, dbTypeChoice);
+        int choice;
+        std::cin >> choice;
         
-        // Load existing index if specified
-        if (!loadIndexPath.empty()) {
-            std::cout << "Loading index from: " << loadIndexPath << std::endl;
-            engine.loadIndex(loadIndexPath);
-            std::cout << std::endl;
+        if (std::cin.fail()) {
+            std::cin.clear();
+            std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            std::cout << "Invalid input. Please enter a number." << std::endl;
+            continue;
         }
         
-        // Index directory if specified
-        if (needIndex && !indexDir.empty()) {
-            std::cout << "Indexing directory: " << indexDir << std::endl;
-            std::cout << "Recursive: " << (recursive ? "Yes" : "No") << std::endl;
-            std::cout << std::endl;
-            
-            engine.indexDirectory(indexDir, recursive);
-            
-            std::cout << "\nIndexing completed!" << std::endl;
+        switch (choice) {
+            case 1:
+                searchAIEngineer(engine);
+                break;
+            case 2:
+                searchSoftwareDeveloper(engine);
+                break;
+            case 3:
+                searchDataScientist(engine);
+                break;
+            case 4:
+                customSearch(engine);
+                break;
+            case 5:
+                std::cout << "\nReindexing CVs from: " << cvDirectory << std::endl;
+                engine.indexDirectory(cvDirectory, true);
+                std::cout << "\nSaving updated index..." << std::endl;
+                engine.saveCVIndex(indexPath);
+                std::cout << "✓ Index updated successfully!\n" << std::endl;
+                break;
+            case 6:
+                std::cout << "\nThank you for using CV Search Engine. Goodbye!" << std::endl;
+                return 0;
+            default:
+                std::cout << "Invalid choice. Please select 1-6." << std::endl;
         }
-        
-        // Save index if specified
-        if (!saveIndexPath.empty()) {
-            std::cout << "\nSaving index to: " << saveIndexPath << std::endl;
-            engine.saveIndex(saveIndexPath);
-            std::cout << std::endl;
-        }
-        
-        // Perform search if specified
-        if (needSearch) {
-            if (!searchFile.empty()) {
-                std::cout << "\nSearching for files similar to file: " << searchFile << std::endl;
-                auto results = engine.searchSimilarFiles(searchFile, topK);
-                printResults(results);
-            } else if (!searchText.empty()) {
-                std::cout << "\nSearching for files similar to text query: \"" << searchText << "\"" << std::endl;
-               
-        }}
-        
-        std::cout << "\nDone!" << std::endl;
-        
-    } catch (const std::exception& e) {
-        std::cerr << "\nError: " << e.what() << std::endl;
-        return 1;
     }
     
     return 0;
