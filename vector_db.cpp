@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <queue>
+#include <cstring>
 
 // For FAISS
 #ifdef USE_FAISS
@@ -95,7 +96,7 @@ std::vector<SearchResult> InMemoryVectorDB::search(
         SearchResult result;
         result.id = similarities[i].second;
         result.similarity = similarities[i].first;
-        result.distance = 1.0f - similarities[i].first;  // Convert to distance
+        result.distance = 1.0f - similarities[i].first;
         result.metadata = metadataStore[result.id];
         results.push_back(result);
     }
@@ -185,25 +186,59 @@ std::string InMemoryVectorDB::getMetadata(size_t id) const {
 #ifdef USE_FAISS
 
 FAISSVectorDB::FAISSVectorDB(int dimension, const std::string& indexType)
-    : dimension(dimension), faissIndex(nullptr), indexType(indexType) {
+    : dimension(dimension), faissIndex(nullptr), indexType(indexType), 
+      quantizer(nullptr), isTrained(false) {
     createIndex();
 }
-
 FAISSVectorDB::~FAISSVectorDB() {
     if (faissIndex) {
-        delete static_cast<faiss::Index*>(faissIndex);
+        // Check if it's an IVF index to avoid double-delete of quantizer
+        faiss::Index* index = static_cast<faiss::Index*>(faissIndex);
+        faiss::IndexIVFFlat* ivfIndex = dynamic_cast<faiss::IndexIVFFlat*>(index);
+        
+        if (ivfIndex) {
+            // IVF index owns the quantizer, so just delete the index
+            // Don't delete quantizer separately as it's owned by IndexIVF
+            delete ivfIndex;
+        } else {
+            // For Flat index, just delete normally
+            delete index;
+        }
+        
+        faissIndex = nullptr;
+        quantizer = nullptr;  // Set to null but don't delete (owned by IVF)
     }
 }
 
 void FAISSVectorDB::createIndex() {
     if (indexType == "Flat") {
-        faissIndex = new faiss::IndexFlatL2(dimension);
+        // Flat index - no training needed, works with any number of vectors
+        faissIndex = new faiss::IndexFlatIP(dimension);  // Inner Product for cosine similarity
+        isTrained = true;
+        quantizer = nullptr;  // No quantizer for Flat
+        std::cout << "Created FAISS Flat index (dimension: " << dimension << ")" << std::endl;
     } else if (indexType == "IVF") {
-        // IVF with 100 centroids
-        auto quantizer = new faiss::IndexFlatL2(dimension);
-        faissIndex = new faiss::IndexIVFFlat(quantizer, dimension, 100);
+        // IVF index - needs training with at least 30 vectors
+        int nlist = 10;  // Number of clusters - small for flexibility
+        
+        // Create quantizer (will be owned by IndexIVFFlat)
+        faiss::IndexFlat* q = new faiss::IndexFlatIP(dimension);
+        
+        // Create IVF index - it takes ownership of the quantizer
+        auto* ivfIndex = new faiss::IndexIVFFlat(q, dimension, nlist);
+        
+        faissIndex = ivfIndex;
+        quantizer = q;  // Keep reference but IVF owns it
+        isTrained = false;
+        
+        std::cout << "Created FAISS IVF index (dimension: " << dimension 
+                  << ", needs training with 30+ vectors)" << std::endl;
     } else {
-        faissIndex = new faiss::IndexFlatL2(dimension);
+        // Default to Flat
+        faissIndex = new faiss::IndexFlatIP(dimension);
+        isTrained = true;
+        quantizer = nullptr;
+        std::cout << "Created FAISS Flat index (default)" << std::endl;
     }
 }
 
@@ -213,44 +248,146 @@ void FAISSVectorDB::addVectors(
     
     if (vectors.empty()) return;
     
-    // Flatten vectors for FAISS
-    std::vector<float> flatVectors;
-    flatVectors.reserve(vectors.size() * dimension);
-    
-    for (const auto& vec : vectors) {
-        if (static_cast<int>(vec.size()) != dimension) {
-            throw std::runtime_error("Vector dimension mismatch");
-        }
-        flatVectors.insert(flatVectors.end(), vec.begin(), vec.end());
+    if (vectors.size() != metadata.size()) {
+        std::cerr << "Warning: vectors and metadata size mismatch" << std::endl;
+        // Use the minimum size to avoid index issues
+        size_t minSize = std::min(vectors.size(), metadata.size());
+        std::cerr << "Will process only " << minSize << " vectors" << std::endl;
     }
     
-    // Add to FAISS index
-    auto* index = static_cast<faiss::Index*>(faissIndex);
-    index->add(vectors.size(), flatVectors.data());
+    // Flatten vectors for FAISS
+    std::vector<float> flatVectors;
+    std::vector<std::string> validMetadata;
     
-    // Store metadata
-    metadataStore.insert(metadataStore.end(), metadata.begin(), metadata.end());
+    flatVectors.reserve(vectors.size() * dimension);
+    validMetadata.reserve(vectors.size());
+    
+    for (size_t i = 0; i < vectors.size(); ++i) {
+        if (static_cast<int>(vectors[i].size()) != dimension) {
+            std::cerr << "Warning: Vector " << i << " dimension mismatch. Expected " 
+                      << dimension << ", got " << vectors[i].size() << std::endl;
+            continue;  // Skip this vector
+        }
+        
+        flatVectors.insert(flatVectors.end(), vectors[i].begin(), vectors[i].end());
+        
+        // Only add metadata if we have it
+        if (i < metadata.size()) {
+            validMetadata.push_back(metadata[i]);
+        } else {
+            validMetadata.push_back("");  // Empty metadata as fallback
+        }
+    }
+    
+    size_t numValidVectors = flatVectors.size() / dimension;
+    
+    if (numValidVectors == 0) {
+        std::cerr << "Warning: No valid vectors to add" << std::endl;
+        return;
+    }
+    
+    auto* index = static_cast<faiss::Index*>(faissIndex);
+    
+    // Handle IVF training
+    if (indexType == "IVF" && !isTrained) {
+        // Accumulate training vectors
+        trainingVectors.insert(trainingVectors.end(), 
+                              flatVectors.begin(), flatVectors.end());
+        
+        size_t totalVectors = trainingVectors.size() / dimension;
+        
+        if (totalVectors >= 30) {
+            std::cout << "Training FAISS IVF index with " << totalVectors << " vectors..." << std::endl;
+            
+            try {
+                index->train(totalVectors, trainingVectors.data());
+                isTrained = true;
+                
+                // Add all accumulated vectors
+                index->add(totalVectors, trainingVectors.data());
+                
+                // Store metadata for all accumulated vectors
+                metadataStore.insert(metadataStore.end(), 
+                                   pendingMetadata.begin(), 
+                                   pendingMetadata.end());
+                metadataStore.insert(metadataStore.end(), 
+                                   validMetadata.begin(), 
+                                   validMetadata.end());
+                
+                pendingMetadata.clear();
+                trainingVectors.clear();
+                
+                std::cout << "✓ Training complete. Index ready for use." << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "IVF training failed: " << e.what() << std::endl;
+                std::cerr << "Falling back to accumulation mode..." << std::endl;
+                pendingMetadata.insert(pendingMetadata.end(), 
+                                     validMetadata.begin(), 
+                                     validMetadata.end());
+            }
+        } else {
+            std::cout << "Accumulating vectors for IVF training (" 
+                      << totalVectors << "/30)..." << std::endl;
+            pendingMetadata.insert(pendingMetadata.end(), 
+                                 validMetadata.begin(), 
+                                 validMetadata.end());
+        }
+    } else if (isTrained || indexType == "Flat") {
+        // Already trained or using Flat index - just add vectors
+        try {
+            index->add(numValidVectors, flatVectors.data());
+            metadataStore.insert(metadataStore.end(), 
+                               validMetadata.begin(), 
+                               validMetadata.end());
+        } catch (const std::exception& e) {
+            std::cerr << "Error adding vectors to FAISS: " << e.what() << std::endl;
+            throw;
+        }
+    }
 }
 
 std::vector<SearchResult> FAISSVectorDB::search(
     const std::vector<float>& query,
     int k) {
     
+    if (static_cast<int>(query.size()) != dimension) {
+        throw std::runtime_error("Query dimension mismatch");
+    }
+    
     auto* index = static_cast<faiss::Index*>(faissIndex);
+    
+    // Check if we can search
+    if (indexType == "IVF" && !isTrained) {
+        std::cerr << "Warning: IVF index not yet trained. Need at least 30 documents." << std::endl;
+        return {};
+    }
+    
+    if (index->ntotal == 0) {
+        std::cerr << "Warning: Index is empty, no vectors to search." << std::endl;
+        return {};
+    }
+    
+    k = std::min(k, static_cast<int>(index->ntotal));
     
     std::vector<float> distances(k);
     std::vector<faiss::idx_t> labels(k);
     
-    index->search(1, query.data(), k, distances.data(), labels.data());
+    try {
+        index->search(1, query.data(), k, distances.data(), labels.data());
+    } catch (const std::exception& e) {
+        std::cerr << "FAISS search error: " << e.what() << std::endl;
+        return {};
+    }
     
     std::vector<SearchResult> results;
     for (int i = 0; i < k; ++i) {
-        if (labels[i] >= 0) {
+        if (labels[i] >= 0 && labels[i] < static_cast<int>(metadataStore.size())) {
             SearchResult result;
             result.id = labels[i];
-            result.distance = distances[i];
-            result.similarity = 1.0f / (1.0f + distances[i]);
-            result.metadata = getMetadata(labels[i]);
+            // Convert Inner Product distance to similarity (already in [0,1] for normalized vectors)
+            result.similarity = distances[i];
+            result.distance = 1.0f - distances[i];
+            result.metadata = metadataStore[labels[i]];
             results.push_back(result);
         }
     }
@@ -259,12 +396,23 @@ std::vector<SearchResult> FAISSVectorDB::search(
 }
 
 void FAISSVectorDB::saveIndex(const std::string& path) {
+    if (indexType == "IVF" && !isTrained) {
+        throw std::runtime_error("Cannot save untrained IVF index. Need at least 30 documents.");
+    }
+    
     auto* index = static_cast<faiss::Index*>(faissIndex);
     faiss::write_index(index, path.c_str());
     
     // Save metadata separately
     std::string metaPath = path + ".meta";
     std::ofstream metaFile(metaPath, std::ios::binary);
+    
+    // Save index type and training status
+    size_t typeLen = indexType.length();
+    metaFile.write(reinterpret_cast<const char*>(&typeLen), sizeof(typeLen));
+    metaFile.write(indexType.c_str(), typeLen);
+    metaFile.write(reinterpret_cast<const char*>(&isTrained), sizeof(isTrained));
+    
     size_t numMeta = metadataStore.size();
     metaFile.write(reinterpret_cast<const char*>(&numMeta), sizeof(numMeta));
     for (const auto& meta : metadataStore) {
@@ -273,19 +421,42 @@ void FAISSVectorDB::saveIndex(const std::string& path) {
         metaFile.write(meta.c_str(), len);
     }
     metaFile.close();
+    
+    std::cout << "FAISS index saved to: " << path << std::endl;
 }
 
 void FAISSVectorDB::loadIndex(const std::string& path) {
     if (faissIndex) {
         delete static_cast<faiss::Index*>(faissIndex);
+        faissIndex = nullptr;
+        quantizer = nullptr;
     }
     
     faissIndex = faiss::read_index(path.c_str());
+    auto* index = static_cast<faiss::Index*>(faissIndex);
+    
+    // Try to get quantizer if it's an IVF index
+    auto* ivfIndex = dynamic_cast<faiss::IndexIVFFlat*>(index);
+    if (ivfIndex) {
+        quantizer = static_cast<faiss::IndexFlat*>(ivfIndex->quantizer);
+        isTrained = ivfIndex->is_trained;
+    } else {
+        isTrained = true;  // Flat indices are always "trained"
+    }
     
     // Load metadata
     std::string metaPath = path + ".meta";
     std::ifstream metaFile(metaPath, std::ios::binary);
     if (metaFile.is_open()) {
+        // Read index type
+        size_t typeLen;
+        metaFile.read(reinterpret_cast<char*>(&typeLen), sizeof(typeLen));
+        indexType.resize(typeLen);
+        metaFile.read(&indexType[0], typeLen);
+        
+        // Read training status
+        metaFile.read(reinterpret_cast<char*>(&isTrained), sizeof(isTrained));
+        
         size_t numMeta;
         metaFile.read(reinterpret_cast<char*>(&numMeta), sizeof(numMeta));
         metadataStore.clear();
@@ -299,6 +470,10 @@ void FAISSVectorDB::loadIndex(const std::string& path) {
         }
         metaFile.close();
     }
+    
+    std::cout << "FAISS index loaded from: " << path 
+              << " (type: " << indexType 
+              << ", vectors: " << index->ntotal << ")" << std::endl;
 }
 
 size_t FAISSVectorDB::size() const {
@@ -317,7 +492,7 @@ std::string FAISSVectorDB::getMetadata(size_t id) const {
 
 // Stub implementation when FAISS is not available
 FAISSVectorDB::FAISSVectorDB(int dimension, const std::string& indexType)
-    : dimension(dimension), faissIndex(nullptr), indexType(indexType) {
+    : dimension(dimension), faissIndex(nullptr), indexType(indexType){
     std::cerr << "FAISS not available. Compile with -DUSE_FAISS" << std::endl;
 }
 
@@ -357,13 +532,17 @@ HNSWVectorDB::HNSWVectorDB(int dimension, size_t maxElements,
     : dimension(dimension), hnswIndex(nullptr), maxElements(maxElements),
       M(M), efConstruction(efConstruction), currentSize(0) {
     
-    auto* index = new hnswlib::L2Space(dimension);
-    hnswIndex = new hnswlib::HierarchicalNSW<float>(index, maxElements, M, efConstruction);
+    auto* space = new hnswlib::InnerProductSpace(dimension);
+    hnswIndex = new hnswlib::HierarchicalNSW<float>(space, maxElements, M, efConstruction);
+    
+    std::cout << "Created HNSW index (dimension: " << dimension << ")" << std::endl;
 }
 
 HNSWVectorDB::~HNSWVectorDB() {
     if (hnswIndex) {
-        delete static_cast<hnswlib::HierarchicalNSW<float>*>(hnswIndex);
+        auto* index = static_cast<hnswlib::HierarchicalNSW<float>*>(hnswIndex);
+        delete index->getSpaceInterface();
+        delete index;
     }
 }
 
@@ -432,10 +611,12 @@ void HNSWVectorDB::saveIndex(const std::string& path) {
 
 void HNSWVectorDB::loadIndex(const std::string& path) {
     if (hnswIndex) {
-        delete static_cast<hnswlib::HierarchicalNSW<float>*>(hnswIndex);
+        auto* index = static_cast<hnswlib::HierarchicalNSW<float>*>(hnswIndex);
+        delete index->getSpaceInterface();
+        delete index;
     }
     
-    auto* space = new hnswlib::L2Space(dimension);
+    auto* space = new hnswlib::InnerProductSpace(dimension);
     hnswIndex = new hnswlib::HierarchicalNSW<float>(space, path);
     
     auto* index = static_cast<hnswlib::HierarchicalNSW<float>*>(hnswIndex);
