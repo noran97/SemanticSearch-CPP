@@ -15,13 +15,17 @@ namespace fs = std::filesystem;
 class TextExtractor {
 public:
     std::string extractText(const std::string& filePath);
-    
+std::pair<std::string, std::vector<std::pair<int, size_t>>> extractFromPDFWithPages(const std::string& filePath);  
+std::string extractFromImageWithLanguage(const std::string& filePath, const std::string& languages);
+    std::string extractPageWithOCR(const std::string& pdfPath, int pageNum) ;  
 private:
+
     std::string getFileExtension(const std::string& filePath);
     std::string extractFromPDF(const std::string& filePath);
     std::string extractFromImage(const std::string& filePath);
     std::string extractFromWord(const std::string& filePath);
     std::string extractFromText(const std::string& filePath);
+    
 };
 
 // ============== Text Chunker ==============

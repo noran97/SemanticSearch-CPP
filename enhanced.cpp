@@ -164,7 +164,8 @@ std::string TextExtractor::extractText(const std::string& filePath) {
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
     
     if (ext == ".pdf") {
-        return extractFromPDF(filePath);
+        // FIXED: extractFromPDFWithPages returns a pair, we only need the text
+        return extractFromPDFWithPages(filePath).first;  // Get only the text part
     } else if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" || ext == ".tiff") {
         return extractFromImage(filePath);
     } else if (ext == ".doc" || ext == ".docx") {
@@ -175,7 +176,6 @@ std::string TextExtractor::extractText(const std::string& filePath) {
     
     return "";
 }
-
 std::string TextExtractor::getFileExtension(const std::string& filePath) {
     size_t dotPos = filePath.find_last_of('.');
     if (dotPos != std::string::npos) {
@@ -183,7 +183,120 @@ std::string TextExtractor::getFileExtension(const std::string& filePath) {
     }
     return "";
 }
+std::string TextExtractor::extractPageWithOCR(const std::string& pdfPath, int pageNum) {
+    try {
+        // Convert PDF page to image using pdftoppm
+        std::string outputPrefix = "/tmp/pdf_page_" + std::to_string(getpid()) + 
+                                  "_" + std::to_string(pageNum);
+        
+        std::stringstream cmd;
+        cmd << "pdftoppm -f " << (pageNum + 1) 
+            << " -l " << (pageNum + 1)
+            << " -r 300"  // 300 DPI for better OCR
+            << " \"" << pdfPath << "\""
+            << " \"" << outputPrefix << "\""
+            << " 2>/dev/null";
+        
+        int ret = system(cmd.str().c_str());
+        if (ret != 0) {
+            return "";
+        }
+        
+        // pdftoppm adds -1 suffix
+        std::string imageFile = outputPrefix + "-1.ppm";
+        
+        // Check if file exists
+        std::ifstream check(imageFile);
+        if (!check.good()) {
+            return "";
+        }
+        check.close();
+        
+        // OCR with Arabic support
+        std::string ocrText = extractFromImageWithLanguage(imageFile, "ara+eng");
+        
+        // Clean up
+        std::remove(imageFile.c_str());
+        
+        return ocrText;
+        
+    } catch (const std::exception& e) {
+        return "";
+    }
+}
 
+std::string TextExtractor::extractFromImageWithLanguage(
+    const std::string& filePath, 
+    const std::string& languages) {
+    
+    try {
+        auto tess = std::make_unique<tesseract::TessBaseAPI>();
+        
+        // Initialize with Arabic + English
+        if (tess->Init(NULL, languages.c_str())) {
+            std::cerr << "Could not initialize tesseract with: " << languages << std::endl;
+            return "";
+        }
+        
+        // Use LSTM engine (better for Arabic)
+        tess->SetVariable("tessedit_ocr_engine_mode", "1");
+        tess->SetPageSegMode(tesseract::PSM_AUTO);
+        
+        // Load and preprocess image
+        cv::Mat image = cv::imread(filePath);
+        if (image.empty()) {
+            return "";
+        }
+        
+        cv::Mat processed;
+        
+        // Convert to grayscale
+        cv::cvtColor(image, processed, cv::COLOR_BGR2GRAY);
+        
+        // Enhance contrast
+        cv::Mat enhanced;
+        cv::equalizeHist(processed, enhanced);
+        
+        // Denoise (important for Arabic)
+        cv::fastNlMeansDenoising(enhanced, processed, 10, 7, 21);
+        
+        // Adaptive thresholding (better for varied lighting)
+        cv::adaptiveThreshold(processed, processed, 255, 
+                            cv::ADAPTIVE_THRESH_GAUSSIAN_C, 
+                            cv::THRESH_BINARY, 11, 2);
+        
+        // Save processed image
+        std::string tempPath = "/tmp/ocr_" + std::to_string(getpid()) + ".png";
+        cv::imwrite(tempPath, processed);
+        
+        // Perform OCR
+        Pix* pix = pixRead(tempPath.c_str());
+        std::string result;
+        
+        if (pix) {
+            tess->SetImage(pix);
+            char* outText = tess->GetUTF8Text();
+            if (outText) {
+                result = std::string(outText);
+                delete[] outText;
+            }
+            pixDestroy(&pix);
+        }
+        
+        tess->End();
+        std::remove(tempPath.c_str());
+        
+        return result;
+        
+    } catch (const std::exception& e) {
+        return "";
+    }
+}
+
+// Update existing extractFromImage
+std::string TextExtractor::extractFromImage(const std::string& filePath) {
+    return extractFromImageWithLanguage(filePath, "ara+eng");
+}
 std::string TextExtractor::extractFromPDF(const std::string& filePath) {
     std::string allText;
     try {
@@ -209,7 +322,57 @@ std::string TextExtractor::extractFromPDF(const std::string& filePath) {
     }
     return allText;
 }
-
+std::pair<std::string, std::vector<std::pair<int, size_t>>> 
+TextExtractor::extractFromPDFWithPages(const std::string& filePath) {
+    std::string allText;
+    std::vector<std::pair<int, size_t>> pagePositions;
+    
+    try {
+        auto doc = poppler::document::load_from_file(filePath);
+        if (!doc) {
+            std::cerr << "Failed to load PDF: " << filePath << std::endl;
+            return {allText, pagePositions};
+        }
+        
+        int pages = doc->pages();
+        std::cout << "  Extracting " << pages << " pages..." << std::endl;
+        
+        for (int i = 0; i < pages; ++i) {
+            // Store page number and starting position BEFORE adding text
+            size_t currentPos = allText.length();
+            pagePositions.push_back({i + 1, currentPos});
+            
+            std::cout << "    Page " << (i + 1) << " starts at position " 
+                     << currentPos << std::endl;
+            
+            auto page = doc->create_page(i);
+            if (page) {
+                poppler::ustring pageUString = page->text();
+                poppler::byte_array utf8_bytes = pageUString.to_utf8();
+                std::string pageText(utf8_bytes.data(), utf8_bytes.size());
+                
+                allText += pageText;
+                
+                // Add newline after each page
+                if (i < pages - 1) {
+                    allText += "\n";
+                }
+                
+                std::cout << "    Page " << (i + 1) << " has " 
+                         << pageText.length() << " characters" << std::endl;
+            }
+        }
+        
+        std::cout << "  Total text length: " << allText.length() << " characters" << std::endl;
+        std::cout << "  Page positions stored: " << pagePositions.size() << std::endl;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "PDF extraction error: " << e.what() << std::endl;
+    }
+    
+    return {allText, pagePositions};
+}
+/*
 std::string TextExtractor::extractFromImage(const std::string& filePath) {
     try {
         auto tess = std::make_unique<tesseract::TessBaseAPI>();
@@ -255,7 +418,7 @@ std::string TextExtractor::extractFromImage(const std::string& filePath) {
         return "";
     }
 }
-
+*/
 std::string TextExtractor::extractFromWord(const std::string& filePath) {
     try {
         std::string command = "antiword \"" + filePath + "\" 2>/dev/null";
@@ -721,14 +884,23 @@ void SemanticSearchEngine::processFile(const fs::directory_entry& entry) {
     fileInfo.filename = entry.path().filename().string();
     fileInfo.fileType = ext;
     
-    fileInfo.extractedText = textExtractor.extractText(filePath);
+    // FIXED: Special handling for PDFs to get page positions
+    if (ext == ".pdf") {
+        auto [text, pages] = textExtractor.extractFromPDFWithPages(filePath);
+        fileInfo.extractedText = text;
+        fileInfo.pagePositions = pages;
+        
+        std::cout << "  Extracted " << text.length() << " chars with " 
+                  << pages.size() << " page positions" << std::endl;
+    } else {
+        fileInfo.extractedText = textExtractor.extractText(filePath);
+        std::cout << "  Extracted " << fileInfo.extractedText.length() << " chars" << std::endl;
+    }
     
     if (fileInfo.extractedText.empty()) {
         std::cout << "  No text extracted, skipping." << std::endl;
         return;
     }
-    
-    std::cout << "  Extracted text length: " << fileInfo.extractedText.length() << std::endl;
     
     if (useChunking) {
         processFileWithChunking(entry, fileInfo);
@@ -741,7 +913,6 @@ void SemanticSearchEngine::processFileWithChunking(
     const fs::directory_entry& entry, 
     FileInfo& fileInfo) {
     
-    // Split text into chunks
     std::vector<TextChunk> textChunks = textChunker.chunkText(fileInfo.extractedText);
     
     if (textChunks.empty()) {
@@ -749,14 +920,17 @@ void SemanticSearchEngine::processFileWithChunking(
         return;
     }
     
-    size_t fileId = nextFileId++;
+    std::cout << "  Created " << textChunks.size() << " chunks" << std::endl;
+    std::cout << "  File has " << fileInfo.pagePositions.size() << " page positions" << std::endl;
     
+    size_t fileId = nextFileId++;
     std::vector<std::vector<float>> embeddings;
     std::vector<std::string> metadata;
     
     for (auto& textChunk : textChunks) {
-        std::cout << "  Generating embedding for chunk " << textChunk.chunkIndex 
-                  << " (" << textChunk.text.length() << " chars)..." << std::endl;
+        std::cout << "  Processing chunk " << textChunk.chunkIndex 
+                  << " (pos " << textChunk.startPos << "-" << textChunk.endPos 
+                  << ", " << textChunk.text.length() << " chars)" << std::endl;
         
         std::vector<float> embedding = embeddingGenerator.generateEmbedding(textChunk.text);
         
@@ -773,14 +947,43 @@ void SemanticSearchEngine::processFileWithChunking(
         chunkInfo.embedding = embedding;
         chunkInfo.vectorId = vectorDB->size() + embeddings.size();
         
+        // Initialize page numbers
+        chunkInfo.pageNumber = -1;
+        chunkInfo.startPage = -1;
+        chunkInfo.endPage = -1;
+        
+        // Determine which page(s) this chunk belongs to
+        if (!fileInfo.pagePositions.empty()) {
+            for (size_t i = 0; i < fileInfo.pagePositions.size(); ++i) {
+                int pageNum = fileInfo.pagePositions[i].first;
+                size_t pageStart = fileInfo.pagePositions[i].second;
+                size_t pageEnd;
+                
+                if (i + 1 < fileInfo.pagePositions.size()) {
+                    pageEnd = fileInfo.pagePositions[i + 1].second;
+                } else {
+                    pageEnd = fileInfo.extractedText.length();
+                }
+                
+                // Check if chunk is in this page
+                if (chunkInfo.startPos >= pageStart && chunkInfo.startPos < pageEnd) {
+                    chunkInfo.startPage = pageNum;
+                    chunkInfo.pageNumber = pageNum;  // Use start page as primary page
+                    std::cout << "    -> Chunk in page " << pageNum << std::endl;
+                    break;  // Found the page, no need to continue
+                }
+            }
+        }
+        
         fileInfo.chunks.push_back(chunkInfo);
         embeddings.push_back(embedding);
         
-        // Create metadata string
         std::string metaStr = fileInfo.path + "|chunk:" + std::to_string(textChunk.chunkIndex);
+        if (chunkInfo.pageNumber != -1) {
+            metaStr += "|page:" + std::to_string(chunkInfo.pageNumber);
+        }
         metadata.push_back(metaStr);
         
-        // Map vector ID to file and chunk
         vectorToChunkMap[chunkInfo.vectorId] = {fileId, textChunk.chunkIndex};
     }
     
@@ -789,9 +992,7 @@ void SemanticSearchEngine::processFileWithChunking(
         return;
     }
     
-    // Add all embeddings to vector database
     vectorDB->addVectors(embeddings, metadata);
-    
     fileInfoMap[fileId] = fileInfo;
     
     std::cout << "  Indexed successfully with " << fileInfo.chunks.size() 
@@ -943,7 +1144,7 @@ void SemanticSearchEngine::saveIndex(const std::string& indexPath) {
         }
         
         // Write version marker
-        uint32_t version = 2;  // Version 2 with chunking support
+        uint32_t version = 3;  // CHANGED: Version 3 with page numbers
         file.write(reinterpret_cast<const char*>(&version), sizeof(version));
         
         // Write DB type
@@ -991,6 +1192,14 @@ void SemanticSearchEngine::saveIndex(const std::string& indexPath) {
             file.write(reinterpret_cast<const char*>(&textLen), sizeof(textLen));
             file.write(limitedText.c_str(), textLen);
             
+            // ADDED: Write page positions
+            size_t numPagePositions = fileInfo.pagePositions.size();
+            file.write(reinterpret_cast<const char*>(&numPagePositions), sizeof(numPagePositions));
+            for (const auto& pagePos : fileInfo.pagePositions) {
+                file.write(reinterpret_cast<const char*>(&pagePos.first), sizeof(pagePos.first));
+                file.write(reinterpret_cast<const char*>(&pagePos.second), sizeof(pagePos.second));
+            }
+            
             // Write chunks
             size_t numChunks = fileInfo.chunks.size();
             file.write(reinterpret_cast<const char*>(&numChunks), sizeof(numChunks));
@@ -1000,6 +1209,11 @@ void SemanticSearchEngine::saveIndex(const std::string& indexPath) {
                 file.write(reinterpret_cast<const char*>(&chunk.startPos), sizeof(chunk.startPos));
                 file.write(reinterpret_cast<const char*>(&chunk.endPos), sizeof(chunk.endPos));
                 file.write(reinterpret_cast<const char*>(&chunk.vectorId), sizeof(chunk.vectorId));
+                
+                // ADDED: Write page number information
+                file.write(reinterpret_cast<const char*>(&chunk.pageNumber), sizeof(chunk.pageNumber));
+                file.write(reinterpret_cast<const char*>(&chunk.startPage), sizeof(chunk.startPage));
+                file.write(reinterpret_cast<const char*>(&chunk.endPage), sizeof(chunk.endPage));
                 
                 size_t chunkTextLen = chunk.chunkText.length();
                 file.write(reinterpret_cast<const char*>(&chunkTextLen), sizeof(chunkTextLen));
@@ -1040,8 +1254,10 @@ void SemanticSearchEngine::loadIndex(const std::string& indexPath) {
     uint32_t version;
     file.read(reinterpret_cast<char*>(&version), sizeof(version));
     
-    if (version != 2) {
-        std::cerr << "Warning: Index version mismatch (expected 2, got " 
+    std::cout << "Loading index version: " << version << std::endl;
+    
+    if (version < 2 || version > 3) {
+        std::cerr << "Warning: Index version mismatch (expected 2 or 3, got " 
                   << version << ")" << std::endl;
     }
     
@@ -1096,6 +1312,21 @@ void SemanticSearchEngine::loadIndex(const std::string& indexPath) {
         fileInfo.extractedText.resize(textLen);
         file.read(&fileInfo.extractedText[0], textLen);
         
+        // ADDED: Read page positions (only for version 3+)
+        if (version >= 3) {
+            size_t numPagePositions;
+            file.read(reinterpret_cast<char*>(&numPagePositions), sizeof(numPagePositions));
+            fileInfo.pagePositions.resize(numPagePositions);
+            for (size_t j = 0; j < numPagePositions; ++j) {
+                file.read(reinterpret_cast<char*>(&fileInfo.pagePositions[j].first), 
+                         sizeof(fileInfo.pagePositions[j].first));
+                file.read(reinterpret_cast<char*>(&fileInfo.pagePositions[j].second), 
+                         sizeof(fileInfo.pagePositions[j].second));
+            }
+            std::cout << "  Loaded " << numPagePositions << " page positions for " 
+                     << fileInfo.filename << std::endl;
+        }
+        
         // Read chunks
         size_t numChunks;
         file.read(reinterpret_cast<char*>(&numChunks), sizeof(numChunks));
@@ -1107,6 +1338,18 @@ void SemanticSearchEngine::loadIndex(const std::string& indexPath) {
             file.read(reinterpret_cast<char*>(&chunk.endPos), sizeof(chunk.endPos));
             file.read(reinterpret_cast<char*>(&chunk.vectorId), sizeof(chunk.vectorId));
             
+            // ADDED: Read page number information (only for version 3+)
+            if (version >= 3) {
+                file.read(reinterpret_cast<char*>(&chunk.pageNumber), sizeof(chunk.pageNumber));
+                file.read(reinterpret_cast<char*>(&chunk.startPage), sizeof(chunk.startPage));
+                file.read(reinterpret_cast<char*>(&chunk.endPage), sizeof(chunk.endPage));
+            } else {
+                // For older versions, initialize to -1
+                chunk.pageNumber = -1;
+                chunk.startPage = -1;
+                chunk.endPage = -1;
+            }
+            
             size_t chunkTextLen;
             file.read(reinterpret_cast<char*>(&chunkTextLen), sizeof(chunkTextLen));
             chunk.chunkText.resize(chunkTextLen);
@@ -1114,6 +1357,8 @@ void SemanticSearchEngine::loadIndex(const std::string& indexPath) {
             
             fileInfo.chunks.push_back(chunk);
         }
+        
+        std::cout << "  Loaded " << numChunks << " chunks for " << fileInfo.filename << std::endl;
         
         // Read legacy vector ID
         file.read(reinterpret_cast<char*>(&fileInfo.vectorId), sizeof(fileInfo.vectorId));

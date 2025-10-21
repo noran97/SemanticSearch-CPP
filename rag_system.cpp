@@ -56,89 +56,155 @@ public:
     
     void setDebug(bool debug) { debugMode = debug; }
     
-    std::string askQuestion(const std::string& question, int topK = 3, int maxTokens = 800) {
-        std::cout << "\n" << std::string(80, '=') << std::endl;
-        std::cout << "RAG Query" << std::endl;
-        std::cout << std::string(80, '=') << std::endl;
-        std::cout << "Q: " << question << std::endl;
-        std::cout << std::string(80, '-') << std::endl;
-        
-        std::cout << "\n[1/3] Retrieving documents..." << std::endl;
-        auto docs = searchEngine.searchByText(question, topK);
-        
-        if (docs.empty()) {
-            return "No relevant documents found in the index.";
-        }
-        
-        std::cout << "Found " << docs.size() << " documents:" << std::endl;
-        for (size_t i = 0; i < docs.size(); ++i) {
-            std::cout << "  [" << (i+1) << "] " << docs[i].filename 
-                     << " (similarity: " << std::fixed << std::setprecision(4) 
-                     << docs[i].similarity << ")" << std::endl;
-            
-            if (!docs[i].chunks.empty()) {
-                std::cout << "      ↳ " << docs[i].chunks.size() << " chunks indexed" << std::endl;
-            }
-        }
-        
-        if (debugMode) {
-            for (size_t i = 0; i < docs.size(); ++i) {
-                std::cout << "\n--- DOCUMENT [" << docs[i].filename << "] ---\n";
-                
-                if (!docs[i].chunks.empty()) {
-                    std::vector<ChunkInfo> sortedChunks = docs[i].chunks;
-                    std::sort(sortedChunks.begin(), sortedChunks.end(),
-                             [](const ChunkInfo& a, const ChunkInfo& b) {
-                                 return a.similarity > b.similarity;
-                             });
-                    
-                    std::cout << "Top 3 matching chunks:\n";
-                    for (size_t j = 0; j < std::min(size_t(3), sortedChunks.size()); ++j) {
-                        std::cout << "  Chunk #" << sortedChunks[j].chunkIndex 
-                                  << " (sim: " << std::fixed << std::setprecision(4)
-                                  << sortedChunks[j].similarity << "):\n";
-                        std::string preview = sortedChunks[j].chunkText.substr(0, 300);
-                        std::cout << "  " << preview << "...\n\n";
-                    }
-                } else {
-                    std::string preview = docs[i].extractedText.substr(0, 500);
-                    std::cout << preview << (docs[i].extractedText.length() > 500 ? "..." : "") << "\n";
-                }
-                
-                std::cout << "--- END [" << docs[i].filename << "] ---\n";
-            }
-        }
-        
-        std::string answer;
-        
-    
-        if (useLocalLLM) {
-    std::cout << "\n[2/3] Building context from " 
-             << (docs[0].chunks.empty() ? "documents" : "chunks") << "..." << std::endl;
-    std::string context = buildContext(docs);
-    
-    std::cout << "[3/3] Generating answer with local Llama..." << std::endl;
-    std::string prompt = createPrompt(context, question);
-    
-    answer = generateWithLocalLlama(prompt, maxTokens);
-    
-    // Check if it's an actual error from the system (not garbage)
+std::string askQuestion(const std::string& question, int topK = 3, int maxTokens = 800) {
+    std::cout << "\n" << std::string(80, '=') << std::endl;
+    std::cout << "RAG Query" << std::endl;
+    std::cout << std::string(80, '=') << std::endl;
+    std::cout << "Q: " << question << std::endl;
+    std::cout << std::string(80, '-') << std::endl;
 
-}
-        // Add sources
-        answer += "\n\n" + std::string(80, '-') + "\n";
-        answer += "📚 Sources:\n";
-        for (size_t i = 0; i < docs.size(); ++i) {
-            answer += "  [" + std::to_string(i+1) + "] " + docs[i].filename;
-            if (!docs[i].chunks.empty()) {
-                answer += " (" + std::to_string(docs[i].chunks.size()) + " chunks)";
-            }
-            answer += "\n";
-        }
+    std::cout << "\n[1/3] Retrieving documents..." << std::endl;
+    auto docs = searchEngine.searchByText(question, topK);
+
+    if (docs.empty()) {
+        return "No relevant documents found in the index.";
+    }
+
+    std::cout << "Found " << docs.size() << " documents:" << std::endl;
+    for (size_t i = 0; i < docs.size(); ++i) {
+        std::cout << "[" << (i+1) << "] " << docs[i].filename 
+                  << " (similarity: " << std::fixed << std::setprecision(4) 
+                  << docs[i].similarity << ")" << std::endl;
         
-        return answer;
+        if (!docs[i].chunks.empty()) {
+            std::vector<ChunkInfo> sortedChunks = docs[i].chunks;
+            std::sort(sortedChunks.begin(), sortedChunks.end(),
+                     [](const ChunkInfo& a, const ChunkInfo& b) {
+                         return a.similarity > b.similarity;
+                     });
+            
+            std::cout << "      ↳ Most relevant chunks:" << std::endl;
+            for (size_t j = 0; j < std::min(size_t(3), sortedChunks.size()); ++j) {
+                std::string pageInfo = (sortedChunks[j].pageNumber != -1) 
+                    ? " (Page " + std::to_string(sortedChunks[j].pageNumber) + ")" : "";
+                std::cout << "        • Chunk #" << sortedChunks[j].chunkIndex
+                          << pageInfo
+                          << " (sim: " << std::fixed << std::setprecision(4)
+                          << sortedChunks[j].similarity << ")" << std::endl;
+            }
+        }
     }
     
+    if (debugMode) {
+        for (size_t i = 0; i < docs.size(); ++i) {
+            std::cout << "\n--- DOCUMENT [" << docs[i].filename << "] ---\n";
+            
+            if (!docs[i].chunks.empty()) {
+                std::vector<ChunkInfo> sortedChunks = docs[i].chunks;
+                std::sort(sortedChunks.begin(), sortedChunks.end(),
+                         [](const ChunkInfo& a, const ChunkInfo& b) {
+                             return a.similarity > b.similarity;
+                         });
+                
+                std::cout << "Top 3 matching chunks:\n";
+                for (size_t j = 0; j < std::min(size_t(3), sortedChunks.size()); ++j) {
+                    std::string pageInfo = (sortedChunks[j].pageNumber != -1) 
+                        ? " [Page " + std::to_string(sortedChunks[j].pageNumber) + "]" : "";
+                    std::cout << "  Chunk #" << sortedChunks[j].chunkIndex 
+                              << pageInfo
+                              << " (sim: " << std::fixed << std::setprecision(4)
+                              << sortedChunks[j].similarity << "):\n";
+                    std::string preview = sortedChunks[j].chunkText.substr(0, 300);
+                    std::cout << "  " << preview << "...\n\n";
+                }
+            } else {
+                std::string preview = docs[i].extractedText.substr(0, 500);
+                std::cout << preview << (docs[i].extractedText.length() > 500 ? "..." : "") << "\n";
+            }
+            
+            std::cout << "--- END [" << docs[i].filename << "] ---\n";
+        }
+    }
+    
+    std::string answer;
+    
+    if (useLocalLLM) {
+        std::cout << "\n[2/3] Building context from top 3 global chunks..." << std::endl;
+        std::string context = buildContext(docs);
+        
+        std::cout << "[3/3] Generating answer with local Llama..." << std::endl;
+        std::string prompt = createPrompt(context, question);
+        
+        answer = generateWithLocalLlama(prompt, maxTokens);
+    } else {
+        answer = buildSmartAnswer(docs, question);
+    }
+    
+    // NEW: Collect all chunks globally and sort them
+    struct GlobalChunk {
+        std::string filename;
+        int chunkIndex;
+        int pageNumber;
+        float similarity;
+        std::string chunkText;
+    };
+    
+    std::vector<GlobalChunk> allChunks;
+    
+    // Collect all chunks with their page numbers
+    for (size_t i = 0; i < docs.size(); ++i) {
+        if (!docs[i].chunks.empty()) {
+            for (const auto& chunk : docs[i].chunks) {
+                GlobalChunk gc;
+                gc.filename = docs[i].filename;
+                gc.chunkIndex = chunk.chunkIndex;
+                gc.pageNumber = chunk.pageNumber;  // This should preserve the page number
+                gc.similarity = chunk.similarity;
+                gc.chunkText = chunk.chunkText;
+                allChunks.push_back(gc);
+                
+                // DEBUG: Print to verify page numbers are being collected
+                if (debugMode) {
+                    std::cout << "  Collected: " << gc.filename 
+                             << " Chunk #" << gc.chunkIndex 
+                             << " Page: " << gc.pageNumber 
+                             << " Sim: " << gc.similarity << std::endl;
+                }
+            }
+        }
+    }
+    
+    // Sort all chunks globally by similarity
+    std::sort(allChunks.begin(), allChunks.end(),
+             [](const GlobalChunk& a, const GlobalChunk& b) {
+                 return a.similarity > b.similarity;
+             });
+    
+    // Add sources with top 3 global chunks INCLUDING page numbers
+    answer += "\n\n" + std::string(80, '-') + "\n";
+    answer += "📚 Sources (Top 3 chunks globally):\n";
+    
+    size_t numChunksToShow = std::min(size_t(3), allChunks.size());
+    for (size_t i = 0; i < numChunksToShow; ++i) {
+        answer += "  [" + std::to_string(i+1) + "] " + allChunks[i].filename;
+        answer += " - Chunk #" + std::to_string(allChunks[i].chunkIndex);
+        
+        // Add page number if available
+        if (allChunks[i].pageNumber != -1) {
+            answer += " [Page " + std::to_string(allChunks[i].pageNumber) + "]";
+        } else {
+            answer += " [Page: N/A]";  // Debug: Show when page is not available
+        }
+        
+        // Format similarity to show 4 decimal places
+        std::stringstream simStr;
+        simStr << std::fixed << std::setprecision(4) << allChunks[i].similarity;
+        answer += " (similarity: " + simStr.str() + ")";
+        answer += "\n";
+    }
+    
+    return answer;
+}
 private:
     SemanticSearchEngine& searchEngine;
     std::string llamaBinary;
@@ -451,72 +517,156 @@ bool isGarbageResponse(const std::string& text) {
         std::string extracted = result.str();
         return extracted.empty() ? text.substr(0, std::min(size_t(1500), text.length())) : extracted;
     }
+std::string buildSmartAnswer(const std::vector<FileInfo>& docs, const std::string& question) {
+    std::stringstream answer;
+    answer << "Based on the most relevant sections:\n\n";
     
-    std::string buildSmartAnswer(const std::vector<FileInfo>& docs, const std::string& question) {
-        std::stringstream answer;
-        answer << "Based on the retrieved documents:\n\n";
-        
-        for (size_t i = 0; i < docs.size(); ++i) {
-            std::string text = cleanText(getRelevantText(docs[i]));
-            
-            if (text.length() < 50) {
-                answer << "📄 " << docs[i].filename << ":\n";
-                answer << "   (Insufficient text content)\n\n";
-                continue;
+    // NEW: Collect all chunks globally with page numbers
+    struct GlobalChunk {
+        std::string filename;
+        int chunkIndex;
+        int pageNumber;
+        float similarity;
+        std::string chunkText;
+    };
+    
+    std::vector<GlobalChunk> allChunks;
+    
+    for (const auto& doc : docs) {
+        if (!doc.chunks.empty()) {
+            for (const auto& chunk : doc.chunks) {
+                GlobalChunk gc;
+                gc.filename = doc.filename;
+                gc.chunkIndex = chunk.chunkIndex;
+                gc.pageNumber = chunk.pageNumber;
+                gc.similarity = chunk.similarity;
+                gc.chunkText = chunk.chunkText;
+                allChunks.push_back(gc);
             }
-            
-            answer << "📄 " << docs[i].filename << " (similarity: " 
-                   << std::fixed << std::setprecision(3) << docs[i].similarity << ")";
-            
-            if (!docs[i].chunks.empty()) {
-                answer << " [chunked]";
-            }
-            answer << ":\n";
-            
-            std::string relevant = extractRelevantParts(text, question);
-            
-            if (relevant.length() > 800) {
-                relevant = relevant.substr(0, 800) + "...";
-            }
-            
-            answer << relevant << "\n\n";
+        } else {
+            // Handle non-chunked documents
+            GlobalChunk gc;
+            gc.filename = doc.filename;
+            gc.chunkIndex = 0;
+            gc.pageNumber = -1;
+            gc.similarity = doc.similarity;
+            gc.chunkText = doc.extractedText;
+            allChunks.push_back(gc);
         }
-        
-        return answer.str();
     }
     
-    std::string buildContext(const std::vector<FileInfo>& docs) {
-        std::stringstream context;
-        const int MAX_CHARS = 2500;
-        int totalChars = 0;
+    // Sort globally by similarity
+    std::sort(allChunks.begin(), allChunks.end(),
+             [](const GlobalChunk& a, const GlobalChunk& b) {
+                 return a.similarity > b.similarity;
+             });
+    
+    // Show only top 3 chunks globally
+    size_t numChunksToShow = std::min(size_t(3), allChunks.size());
+    
+    for (size_t i = 0; i < numChunksToShow; ++i) {
+        answer << "📄 " << allChunks[i].filename 
+               << " - Chunk #" << allChunks[i].chunkIndex;
         
-        for (size_t i = 0; i < docs.size(); ++i) {
-            std::string text = cleanText(getRelevantText(docs[i]));
-            
-            if (text.length() < 50) continue;
-            
-            int remainingDocs = docs.size() - i;
-            int allowedChars = (MAX_CHARS - totalChars) / remainingDocs;
-            
-            if (allowedChars <= 0) break;
-            
-            if (static_cast<int>(text.length()) > allowedChars) {
-                text = text.substr(0, allowedChars) + "...";
-            }
-            
-            context << "[" << docs[i].filename;
-            if (!docs[i].chunks.empty()) {
-                context << " - relevant sections";
-            }
-            context << "]\n";
-            context << text << "\n\n";
-            totalChars += text.length();
-            
-            if (totalChars >= MAX_CHARS) break;
+        // Add page number
+        if (allChunks[i].pageNumber != -1) {
+            answer << " [Page " << allChunks[i].pageNumber << "]";
         }
         
-        return context.str();
+        answer << " (similarity: " << std::fixed << std::setprecision(3)
+               << allChunks[i].similarity << "):\n\n";
+        
+        std::string text = cleanText(allChunks[i].chunkText);
+        std::string relevant = extractRelevantParts(text, question);
+        
+        if (relevant.length() > 600) {
+            relevant = relevant.substr(0, 600) + "...";
+        }
+        
+        answer << "  " << relevant << "\n\n";
     }
+    
+    return answer.str();
+}
+std::string buildContext(const std::vector<FileInfo>& docs) {
+    std::stringstream context;
+    const int MAX_CHARS = 2500;
+    int totalChars = 0;
+    
+    // NEW: Collect all chunks from all documents with page numbers
+    struct GlobalChunk {
+        std::string filename;
+        int chunkIndex;
+        int pageNumber;
+        float similarity;
+        std::string chunkText;
+    };
+    
+    std::vector<GlobalChunk> allChunks;
+    
+    for (const auto& doc : docs) {
+        if (!doc.chunks.empty()) {
+            for (const auto& chunk : doc.chunks) {
+                GlobalChunk gc;
+                gc.filename = doc.filename;
+                gc.chunkIndex = chunk.chunkIndex;
+                gc.pageNumber = chunk.pageNumber;  // Preserve page number
+                gc.similarity = chunk.similarity;
+                gc.chunkText = chunk.chunkText;
+                allChunks.push_back(gc);
+            }
+        } else {
+            // For non-chunked documents
+            GlobalChunk gc;
+            gc.filename = doc.filename;
+            gc.chunkIndex = 0;
+            gc.pageNumber = -1;
+            gc.similarity = doc.similarity;
+            gc.chunkText = doc.extractedText;
+            allChunks.push_back(gc);
+        }
+    }
+    
+    // Sort all chunks globally by similarity (highest first)
+    std::sort(allChunks.begin(), allChunks.end(),
+             [](const GlobalChunk& a, const GlobalChunk& b) {
+                 return a.similarity > b.similarity;
+             });
+    
+    // Take only top 3 chunks globally
+    size_t numChunksToUse = std::min(size_t(3), allChunks.size());
+    
+    for (size_t i = 0; i < numChunksToUse; ++i) {
+        std::string text = cleanText(allChunks[i].chunkText);
+        
+        if (text.length() < 50) continue;
+        
+        int remainingSpace = MAX_CHARS - totalChars;
+        if (remainingSpace <= 0) break;
+        
+        if (static_cast<int>(text.length()) > remainingSpace) {
+            text = text.substr(0, remainingSpace) + "...";
+        }
+        
+        context << "[" << allChunks[i].filename 
+                << " - Chunk #" << allChunks[i].chunkIndex;
+        
+        // Add page number
+        if (allChunks[i].pageNumber != -1) {
+            context << " (Page " << allChunks[i].pageNumber << ")";
+        }
+        
+        context << " (similarity: " << std::fixed << std::setprecision(3) 
+                << allChunks[i].similarity << ")]\n";
+        context << text << "\n\n";
+        
+        totalChars += text.length();
+        
+        if (totalChars >= MAX_CHARS) break;
+    }
+    
+    return context.str();
+}
     
     std::string createPrompt(const std::string& context, const std::string& question) {
     std::stringstream prompt;
